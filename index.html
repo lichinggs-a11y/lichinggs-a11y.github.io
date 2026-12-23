@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>字元湯圓</title>
+<meta name="claude:search" content="一碗用文字字元即時畫出來的 3D 冬至湯圓。點碗可以加湯圓，拖曳可以轉碗，按「吃掉一顆」會出現一張嘴把湯圓吃掉，也能換口味、換字元或用自己的字拼成整碗。棗紅色背景、青花色瓷碗。ASCII art tangyuan bowl, Winter Solstice greeting page, interactive canvas toy.">
+<style>
+:root{color-scheme:dark;--bg:#5c0d1f;--deep:#43081a;--ink:#fff3e2;--soft:#f0c4b4;--teal:#7fd6cb}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:16px/1.55 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;display:flex;flex-direction:column;overflow-x:clip}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{padding:clamp(20px,4vw,40px) 16px 0;text-align:center}
+h1{font:700 clamp(32px,6vw,52px)/1.1 "LXGW WenKai TC","Kaiti TC",serif;margin:0 0 8px}
+header p{margin:0;color:var(--soft)}
+#bowl{display:block;width:100%;height:clamp(320px,60vh,640px);cursor:grab;touch-action:pan-y}
+#bowl:active{cursor:grabbing}
+</style>
+<header>
+  <h1>冬至，來一碗湯圓</h1>
+  <p>點一下碗加湯圓，左右拖曳可以轉碗</p>
+</header>
+<canvas id="bowl" tabindex="0" role="img" aria-label="用文字字元畫成的一碗湯圓。按空白鍵加湯圓，左右方向鍵轉碗。"></canvas>
+
+<style>
+footer{margin-top:auto;background:var(--deep);padding:20px 16px 24px;display:flex;flex-wrap:wrap;justify-content:center;gap:16px 32px}
+fieldset{border:0;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+legend{padding:0 0 6px;font-size:14px;color:var(--soft)}
+button{min-height:44px;padding:8px 16px;border:1.5px solid #a4475a;border-radius:22px;background:none;cursor:pointer}
+button:hover{border-color:var(--ink)}
+button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--deep)}
+button i{display:inline-block;width:14px;height:14px;border-radius:50%;margin-right:8px;vertical-align:-1px;border:1px solid #0003}
+#word{min-height:44px;width:11em;padding:8px 14px;border:1.5px solid #a4475a;border-radius:22px;background:var(--bg)}
+#count{min-width:5em;color:var(--soft);font-size:14px}
+</style>
+<footer>
+  <fieldset><legend>口味</legend><span id="flavors" style="display:contents"></span></fieldset>
+  <fieldset><legend>用什麼字畫</legend><span id="modes" style="display:contents"></span>
+    <input id="word" maxlength="8" aria-label="自訂字，最多八個" placeholder="輸入自己的字"></fieldset>
+  <fieldset><legend>這碗</legend><button id="scoop">吃掉一顆</button><span id="count" role="status"></span></fieldset>
+</footer>
+
+<script>
+{
+/* ========== 1. 可以自己改的設定 ========== */
+const BG = [92, 13, 31];                       // 背景色，要和 CSS 的 --bg 一樣
+const FLAVORS = [                              // 口味：名稱、顏色
+  { name: '原味', rgb: [255, 250, 238] },
+  { name: '紅麴', rgb: [255, 142, 165] },
+  { name: '抹茶', rgb: [190, 219, 116] },
+];
+const MODES = [                                // 字元：由暗到亮排列
+  { name: '符號', chars: '.:-=+*o#%@' },
+  { name: '筆劃', chars: '一二三工王田回圓圓圓', wide: true },
+  { name: '自訂', word: true, wide: true },
+];
+const START = [0, 1, 0, 2, 1, 0, 0];           // 一開始有哪幾顆
+const MAX = 12;
+
+/* ========== 2. 碗的尺寸（3D 空間的單位） ========== */
+const R = 1.6, RI = 1.49, SQ = 0.84;           // 外半徑、內半徑、壓扁比例
+const SOUP = -0.28, SOUPR = 1.43;              // 湯面高度、湯面半徑
+const BALL = 0.33, DIST = 7, PITCH = 0.56;     // 湯圓半徑、鏡頭距離、俯角
+const LIGHT = norm([-0.5, 0.95, 0.45]);
+const PORCELAIN = 0, PATTERN = 1, BROTH = 2, STEAM = 3, FIRST = 4;
+const COLORS = [[255, 238, 216], [96, 200, 190], [240, 160, 62], [255, 226, 208], ...FLAVORS.map(f => f.rgb), [255, 84, 108], [255, 250, 238], [226, 120, 134]];
+const LIP = FIRST + FLAVORS.length, TOOTH = LIP + 1, TONGUE = LIP + 2;   // 嘴巴的顏色接在口味後面
+const LEVELS = 10;
+
+const $ = id => document.getElementById(id);
+const cv = $('bowl'), g = cv.getContext('2d');
+const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
+let flavor = 1, mode = 0, word = '冬至快樂', yaw = 0.3, balls = [], time = 0;
+try {
+  const s = JSON.parse(localStorage.getItem('tangyuan') || '{}');
+  if (FLAVORS[s.flavor]) flavor = s.flavor;
+  if (MODES[s.mode]) mode = s.mode;
+  if (typeof s.word === 'string' && s.word.trim()) word = s.word;
+} catch {}
+const save = () => { try { localStorage.setItem('tangyuan', JSON.stringify({ flavor, mode, word })); } catch {} };
+
+function norm(v) { const l = Math.hypot(...v); return v.map(x => x / l); }
+
+/* ========== 3. 先把每個「顏色 x 亮度 x 字」畫成小圖，之後直接貼，速度快 ========== */
+let W, H, cw, ch, cols, rows, focal, atlas, chars, dpr, sw, sh;
+function setup() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  const m = MODES[mode], f = Math.max(8, Math.min(13, W / 62));
+  chars = [...(m.word ? word.replace(/\s/g, '') || '圓' : m.chars)];
+  sw = Math.ceil(f * (m.wide ? 1 : 0.64) * dpr); sh = Math.ceil(f * (m.wide ? 1.04 : 1) * dpr);
+  cw = sw / dpr; ch = sh / dpr;
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / ch);
+  focal = Math.min(W * 0.42, H * 0.58) * DIST / R;
+  atlas = document.createElement('canvas');
+  atlas.width = sw * chars.length; atlas.height = sh * LEVELS * COLORS.length;
+  const a = atlas.getContext('2d');
+  a.textAlign = 'center'; a.textBaseline = 'middle';
+  a.font = `700 ${f * dpr}px ${m.wide ? '"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif' : 'ui-monospace,Menlo,Consolas,monospace'}`;
+  COLORS.forEach((c, i) => {
+    for (let l = 0; l < LEVELS; l++) {
+      const k = 0.24 + 0.76 * l / (LEVELS - 1);
+      a.fillStyle = `rgb(${c.map((v, j) => Math.round(BG[j] + (v - BG[j]) * k))})`;
+      chars.forEach((s, n) => a.fillText(s, (n + 0.5) * sw, (i * LEVELS + l + 0.5) * sh));
+    }
+  });
+}
+function put(col, row, mat, light) {
+  const l = Math.max(0, Math.min(LEVELS - 1, Math.floor(light * LEVELS)));
+  const n = MODES[mode].word ? (col + row * 3) % chars.length : l;
+  g.drawImage(atlas, n * sw, (mat * LEVELS + l) * sh, sw, sh, col * sw, row * sh, sw, sh);
+}
+
+/* ========== 4. 鏡頭：每一格字射出一條光線 ========== */
+function camera() {
+  const sy = Math.sin(yaw), cy = Math.cos(yaw), sp = Math.sin(PITCH), cp = Math.cos(PITCH);
+  return { o: [DIST * cp * sy, DIST * sp - 0.3, DIST * cp * cy], f: [-cp * sy, -sp, -cp * cy], r: [cy, 0, -sy], u: [-sp * sy, cp, -sp * cy] };
+}
+function ray(c, px, py) {
+  const x = (px - W / 2) / focal, y = (H * 0.46 - py) / focal;
+  return norm([0, 1, 2].map(i => c.f[i] + c.r[i] * x + c.u[i] * y));
+}
+// 光線和（壓扁的）球相交，回傳 [近, 遠]
+function hitSphere(o, d, r, sq) {
+  const oy = o[1] / sq, dy = d[1] / sq;
+  const a = d[0] * d[0] + dy * dy + d[2] * d[2], b = o[0] * d[0] + oy * dy + o[2] * d[2];
+  const q = b * b - a * (o[0] * o[0] + oy * oy + o[2] * o[2] - r * r);
+  if (q < 0) return null;
+  const s = Math.sqrt(q);
+  return [(-b - s) / a, (-b + s) / a];
+}
+const lit = (x, y, z) => Math.max(0, x * LIGHT[0] + y * LIGHT[1] + z * LIGHT[2]);
+
+/* ========== 5. 這條光線打到什麼？回傳 [材質, 亮度] ========== */
+function trace(o, d) {
+  let best = 1e9, mat = -1, light = 0;
+  const out = hitSphere(o, d, R, SQ);
+  if (out) {
+    let t = out[0], x = o[0] + d[0] * t, y = o[1] + d[1] * t, z = o[2] + d[2] * t;
+    if (y <= 0) {                                              // 碗的外側
+      const n = norm([x, y / (SQ * SQ), z]), a = Math.atan2(x, z) * 12 / Math.PI;
+      const wave = -0.36 + 0.09 * Math.sin(a * Math.PI);
+      best = t; mat = (y > -0.13 || Math.abs(y - wave) < 0.055) ? PATTERN : PORCELAIN;
+      light = 0.34 + 0.85 * Math.max(0, n[0] * -0.45 + n[1] * 0.35 + n[2] * 0 + 0.55 * -(n[0] * d[0] + n[1] * d[1] + n[2] * d[2]));
+    } else if (d[1] < 0) {
+      t = -o[1] / d[1]; x = o[0] + d[0] * t; z = o[2] + d[2] * t;
+      const edge = Math.hypot(x, z);
+      if (edge > R) {}                                         // 從碗上方飛過去，沒打到
+      else if (edge > RI) { best = t; mat = PATTERN; light = 0.95; }   // 碗口
+      else {
+        t = (SOUP - o[1]) / d[1]; x = o[0] + d[0] * t; z = o[2] + d[2] * t;
+        const rr = Math.hypot(x, z);
+        if (rr < SOUPR) {                                      // 湯面，加一點波紋和湯圓的影子
+          let shade = 0.5 + 0.1 * Math.sin(rr * 9 - time * 2) + 0.07 * Math.sin(x * 5 + time);
+          for (const b of balls) {
+            const e = Math.hypot(x - b.x - 0.12, z - b.z + 0.1);
+            if (e < BALL * 1.35) shade -= 0.28 * (1 - Math.max(0, b.y - SOUP) / 3);
+          }
+          best = t; mat = BROTH; light = Math.max(0.12, shade);
+        } else {                                               // 碗的內壁
+          const h = hitSphere(o, d, RI, SQ);
+          if (h) { best = h[1]; const q = o.map((v, i) => v + d[i] * h[1]), n = norm([-q[0], -q[1] / (SQ * SQ), -q[2]]); mat = PORCELAIN; light = 0.3 + 0.6 * lit(...n); }
+        }
+      }
+    }
+  }
+  if (mat < 0 && d[1] < 0) {                                   // 碗底的圈足
+    const a = d[0] * d[0] + d[2] * d[2], b = o[0] * d[0] + o[2] * d[2], q = b * b - a * (o[0] * o[0] + o[2] * o[2] - 0.5);
+    if (q > 0) { const t = (-b - Math.sqrt(q)) / a, y = o[1] + d[1] * t; if (y > -1.42 && y < -1.1) { best = t; mat = PATTERN; light = 0.3; } }
+  }
+  for (const b of balls) {                                     // 湯圓
+    const p = [o[0] - b.x, o[1] - b.y, o[2] - b.z], h = hitSphere(p, d, BALL, 1);
+    if (h && h[0] < best) {
+      const n = p.map((v, i) => (v + d[i] * h[0]) / BALL), k = lit(...n);
+      best = h[0]; mat = FIRST + b.kind; light = 0.2 + 0.68 * k + 0.35 * k ** 14;
+    }
+  }
+  return mat < 0 ? null : [mat, light];
+}
+
+/* ========== 6. 湯圓的動作：掉下來、浮起來、互相推開 ========== */
+function add(kind, x, z, y = 1.9) {
+  if (balls.length >= MAX) return false;
+  const r = Math.hypot(x, z), m = SOUPR - BALL;
+  if (r > m) { x *= m / r; z *= m / r; }
+  balls.push({ kind, x, z, y, vx: 0, vy: 0, vz: 0, p: Math.random() * 6 });
+  count(); return true;
+}
+function step(dt) {
+  time += dt;
+  for (const b of balls) {
+    const rest = SOUP + 0.09 + 0.025 * Math.sin(time * 1.7 + b.p);
+    if (b.y > SOUP + BALL) b.vy -= 9 * dt;                     // 在空中：重力
+    else { b.vy += (rest - b.y) * 60 * dt; b.vy *= Math.exp(-5 * dt); }   // 在湯裡：浮力加阻力
+    b.vx += (-b.z * 0.12 - b.x * 0.05) * dt; b.vz += (b.x * 0.12 - b.z * 0.05) * dt;   // 慢慢打轉
+    const drag = Math.exp(-1.6 * dt); b.vx *= drag; b.vz *= drag;
+    b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;
+  }
+  for (let i = 0; i < balls.length; i++) for (let j = 0; j < i; j++) {
+    const a = balls[i], b = balls[j], dx = a.x - b.x || 0.01, dz = a.z - b.z, l = Math.hypot(dx, dz), over = BALL * 2 - l;
+    if (over > 0 && Math.abs(a.y - b.y) < BALL * 1.8) {
+      const px = dx / l * over * 0.3, pz = dz / l * over * 0.3;
+      a.x += px; a.z += pz; b.x -= px; b.z -= pz;
+      a.vx += px; a.vz += pz; b.vx -= px; b.vz -= pz;
+    }
+  }
+  for (const b of balls) { const r = Math.hypot(b.x, b.z), m = SOUPR - BALL * 0.95; if (r > m) { b.x *= m / r; b.z *= m / r; } }
+}
+
+/* ========== 6b. 嘴巴：張開、湯圓飛進去、嚼一嚼、笑一下 ========== */
+let mouth = null, wipe = 0;
+function bite() {
+  const b = balls.pop(); if (!b) return;
+  count();
+  if (still) {                                                 // 減少動態：只顯示一下微笑的嘴
+    mouth = { t: 2, open: 0, size: 1, smile: 1, food: [] }; refresh();
+    clearTimeout(wipe); wipe = setTimeout(() => { mouth = null; draw(); }, 1200);
+    return;
+  }
+  const c = camera(), v = [b.x - c.o[0], b.y - c.o[1], b.z - c.o[2]];
+  const dot = a => a[0] * v[0] + a[1] * v[1] + a[2] * v[2], z = dot(c.f);
+  const food = { kind: b.kind, x: W / 2 + focal * dot(c.r) / z, y: H * 0.46 - focal * dot(c.u) / z, r: BALL * focal / z, t: mouth ? 0 : -0.2 };
+  if (!mouth) mouth = { t: 0, open: 0, size: 0, smile: 0, food: [] };
+  else mouth.t = 0.2;                                          // 連續按：嘴巴馬上再張開
+  mouth.food.push(food);
+}
+function chew(dt) {
+  if (!mouth) return;
+  const m = mouth, t = m.t += dt, ease = k => 1 - Math.exp(-k * dt);
+  m.food.forEach(b => b.t += dt); m.food = m.food.filter(b => b.t < 0.62);
+  m.open += ((t < 0.75 ? 1 : t < 1.75 ? 0.14 + 0.14 * Math.sin((t - 0.75) * 20) : 0) - m.open) * ease(18);
+  m.size += ((t < 2.35 ? 1 : 0) - m.size) * ease(14);
+  m.smile += ((t > 1.7 ? 1 : 0) - m.smile) * ease(12);
+  if (t > 2.65) mouth = null;
+}
+function cells(cx, cy, rx, ry, paint) {                        // 走過一塊範圍裡的每一格，先擦掉再畫
+  for (let r = Math.max(0, Math.floor((cy - ry) / ch)); r <= Math.min(rows - 1, (cy + ry) / ch); r++)
+    for (let k = Math.max(0, Math.floor((cx - rx) / cw)); k <= Math.min(cols - 1, (cx + rx) / cw); k++) {
+      const hit = paint((k + 0.5) * cw - cx, (r + 0.5) * ch - cy);
+      if (!hit) continue;
+      g.clearRect(k * sw, r * sh, sw, sh);
+      if (hit[0] < 0) { g.fillStyle = '#43081a'; g.fillRect(k * sw, r * sh, sw, sh); }
+      else put(k, r, hit[0], hit[1]);
+    }
+}
+function drawMouth() {
+  if (!mouth) return;
+  const m = mouth, unit = focal / DIST, cx = W / 2, cy = H * 0.46 - unit * 0.75, w = 0.64 * unit * m.size;
+  if (w < cw) return;
+  const gap = u => Math.max(ch * 0.5, 0.36 * unit * m.size * m.open * Math.sqrt(1 - u * u));
+  const bend = (u, y) => y + m.smile * 0.2 * unit * (u * u - 0.3);
+  cells(cx, cy, w, unit * 0.7, (x, y) => {
+    const u = x / w; if (Math.abs(u) >= 1) return null;
+    const v = bend(u, y), h = gap(u), lip = 0.17 * unit * m.size * Math.sqrt(1 - u * u);
+    if (Math.abs(v) < h) {
+      if (m.open > 0.3 && v < -h + 0.12 * unit) return [TOOTH, 0.9];
+      if (m.open > 0.3 && v > h * 0.4 && Math.abs(u) < 0.6) return [TONGUE, 0.6];
+      return [-1, 0];
+    }
+    const e = (Math.abs(v) - h) / lip;
+    return e < 1 ? [LIP, (v < 0 ? 0.6 : 0.75) + 0.24 * Math.sin(e * Math.PI)] : null;
+  });
+  for (const b of m.food) {
+    const q = Math.max(0, Math.min(1, b.t / 0.5)), p = q * q * (3 - 2 * q);
+    const x0 = b.x + (cx - b.x) * p, y0 = b.y + (cy - b.y) * p - Math.sin(p * Math.PI) * 0.12 * unit, rad = b.r + (0.25 * unit - b.r) * p;
+    cells(x0, y0, rad, rad, (x, y) => {
+      const nx = x / rad, ny = y / rad, zz = 1 - nx * nx - ny * ny; if (zz < 0) return null;
+      if (q >= 1) { const u = (x0 + x - cx) / w; if (Math.abs(u) >= 1 || Math.abs(bend(u, y0 + y - cy)) >= gap(u)) return null; }
+      const k = Math.max(0, -0.4 * nx - 0.75 * ny + 0.5 * Math.sqrt(zz));
+      return [FIRST + b.kind, 0.2 + 0.68 * k + 0.35 * k ** 14];
+    });
+  }
+}
+
+/* ========== 7. 畫一格畫面 ========== */
+function draw() {
+  g.clearRect(0, 0, cv.width, cv.height);
+  const c = camera();
+  for (let r = 0; r < rows; r++) for (let k = 0; k < cols; k++) {
+    const hit = trace(c.o, ray(c, (k + 0.5) * cw, (r + 0.5) * ch));
+    if (hit) put(k, r, hit[0], hit[1]);
+  }
+  const unit = focal / DIST;                                   // 熱氣
+  for (let i = 0; i < 26; i++) {
+    const life = (time * 0.13 + i * 0.381) % 1, lane = (i % 5 - 2) * 0.42;
+    const x = W / 2 + unit * (lane + 0.14 * Math.sin(life * 9 + i % 5 * 2)), y = H * 0.46 - unit * (0.55 + life * 1.05);
+    if (y > 0) put(Math.floor(x / cw), Math.floor(y / ch), STEAM, 0.55 * Math.sin(life * Math.PI));
+  }
+  drawMouth();
+}
+
+/* ========== 8. 按鈕、滑鼠和鍵盤 ========== */
+const refresh = () => { if (still) { for (let i = 0; i < 240; i++) step(1 / 60); draw(); } };
+function count() { $('count').textContent = balls.length >= MAX ? `${MAX} 顆，滿了` : balls.length ? `${balls.length} 顆` : '吃光了'; $('scoop').disabled = !balls.length; }
+function buttons() {
+  $('flavors').innerHTML = FLAVORS.map((f, i) => `<button id="flavor-${i}" aria-pressed="${i === flavor}"><i style="background:rgb(${f.rgb})"></i>${f.name}</button>`).join('');
+  $('modes').innerHTML = MODES.map((m, i) => `<button id="mode-${i}" aria-pressed="${i === mode}">${m.name}</button>`).join('');
+}
+function press(box, set) {
+  $(box).addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    set(+b.id.split('-')[1]); save(); buttons(); $(b.id).focus();
+  });
+}
+const drop = () => { const a = Math.random() * 6.28, r = Math.random() * 0.8; add(flavor, Math.cos(a) * r, Math.sin(a) * r); refresh(); };
+press('flavors', i => { flavor = i; drop(); });
+press('modes', i => { mode = i; setup(); refresh(); });
+$('word').value = word;
+$('word').addEventListener('input', e => { word = e.target.value; mode = 2; save(); buttons(); setup(); refresh(); });
+$('scoop').addEventListener('click', bite);
+
+let grab = null;
+cv.addEventListener('pointerdown', e => { grab = { x: e.clientX, yaw, moved: false }; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  if (!grab) return;
+  const dx = e.clientX - grab.x;
+  if (Math.abs(dx) > 5) grab.moved = true;
+  if (grab.moved) { yaw = grab.yaw - dx * 0.008; if (still) draw(); }
+});
+cv.addEventListener('pointercancel', () => grab = null);
+cv.addEventListener('pointerup', e => {
+  if (grab && !grab.moved) {                                   // 沒拖曳就是點擊：把湯圓丟在點到的地方
+    const b = cv.getBoundingClientRect(), c = camera(), d = ray(c, e.clientX - b.left, e.clientY - b.top);
+    const t = (SOUP - c.o[1]) / d[1];
+    if (t > 0) add(flavor, c.o[0] + d[0] * t, c.o[2] + d[2] * t);
+    refresh();
+  }
+  grab = null;
+});
+cv.addEventListener('keydown', e => {
+  if (e.key === ' ') { e.preventDefault(); drop(); }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); yaw += e.key === 'ArrowLeft' ? 0.15 : -0.15; if (still) draw(); }
+});
+
+/* ========== 9. 開始 ========== */
+buttons(); setup();
+START.forEach((k, i) => { const a = i * 2.4, r = 0.36 * Math.sqrt(i); add(k, Math.cos(a) * r, Math.sin(a) * r, SOUP + 0.1); });
+for (let i = 0; i < 120; i++) step(1 / 60);
+draw();
+const ro = new ResizeObserver(() => { setup(); draw(); }); ro.observe(cv);
+let last = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (now - last < 31) return;                                 // 每秒約 30 格
+  const dt = Math.min(0.06, (now - last) / 1000); last = now;
+  if (!grab) yaw += dt * 0.12;
+  step(dt / 2); step(dt / 2); chew(dt); draw();
+}
+if (!still) requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
